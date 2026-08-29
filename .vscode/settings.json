@@ -1,0 +1,23 @@
+{
+    "files.associations": {
+        "swephexp.h": "c",
+        "cmath": "c",
+        "swephlib.h": "c",
+        "limits": "c",
+        "random": "c",
+        "swedll.h": "c",
+        "sweephe4.h": "c",
+        "cstdlib": "c",
+        "sweph.h": "c",
+        "numbers": "c",
+        "windows.h": "c",
+        "sweodef.h": "c",
+        "array": "c",
+        "compare": "c",
+        "functional": "c",
+        "tuple": "c",
+        "type_traits": "c",
+        "utility": "c",
+        "string.h": "c"
+    }
+}
