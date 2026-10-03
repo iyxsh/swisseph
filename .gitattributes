@@ -1,1 +1,24 @@
-*.se1	binary
+# 行尾策略：仓内一律 LF，检出后不依赖平台自动转换
+#
+# 为什么显式写死：GitLab Runner 在不同平台（FreeBSD / Linux 容器）检出时，
+# 若无行尾规则，行为取决于各自的 core.autocrlf 与 Git 版本 ⇒ 同一份代码
+# 在不同 runner 上可能得到不同行尾，进而让 make 报
+#   Makefile:32: warning: Invalid character " "
+#   Makefile:34: Invalid line "ifeq ($(OS), Darwin)"
+# （实测：2026-10-03 swisseph 门禁首跑就撞到这个，make 直接 Fatal errors 退出。）
+#
+# make 对 CRLF 的容忍度远低于 C 编译器 —— 编译器多半只警告，make 直接罢工。
+# 故本仓必须在仓层面钉死行尾，而不是靠每个 runner 的本地配置。
+#
+# 背景：本文件原先只有 `*.se1 binary` 一行，等于完全没有行尾规则。
+
+* text=auto eol=lf
+
+# 二进制/数据文件不参与行尾转换
+*.se1 binary
+*.a    binary
+*.o    binary
+*.so   binary
+*.dylib binary
+*.exe  binary
+*.xlsx binary

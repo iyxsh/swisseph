@@ -1,0 +1,217 @@
+# ============================================================
+# swisseph CI —— C 静态库的门禁（编译型）
+#
+# 本仓是 Swiss Ephemeris 的 C 源码（35 个 .c / 23 个 .h + Makefile），
+# 是 AAS 的子模块仓（E94 式 403 风险点）。它的「正确性」等于：
+#   能编译、产物齐、头文件自洽、无凭据入库、体积未失控。
+#
+# 档位 = 检查强度（与 devops-infra / AAS 同一套思路）：
+#   lint   语法关    所有分支    编译通 / 产物存在 / 告警计数 / 行尾体检
+#   govern 治理关    test 与 main  + 头文件自洽 / 无凭据 / 体积护栏 / README
+#   strict 严格关    main         + -Werror 零告警
+#
+# 三级晋升「每级流水线必过」的落法：
+#   develop → lint（dev 档）
+#   test    → lint + govern（test 档）
+#   main    → lint + govern + strict（prod 档）
+#
+# 四处刻意设计
+# ------------------------
+# 1) 不引入任何凭据：门禁纯离线，不读 CI 变量里的令牌。理由：把 PAT 放进 CI 变量
+#    会让任何 job 都能读到它，最小权限治理倒退。
+# 2) 不加 docs-only 跳过：本仓全是秒级静态检查，跳过会让「改注释」失守门禁。
+# 3) **用 gmake，不用 make**（本仓最关键的一条）：
+#    FreeBSD 上同时装了两个 make：
+#      /usr/bin/make        = BSD make（**不支持** ifeq/else/endif 条件语法）
+#      /usr/local/bin/gmake = GNU Make 4.4.1（支持）
+#    本仓 Makefile 是 GNU 语法 ⇒ 调make 会刷出一堆
+#      Makefile:34: Invalid line "ifeq ($(OS), Darwin)"
+#      make: Fatal errors encountered -- cannot continue
+#    ★ 那些 "Invalid character" / "Invalid line" 噪音是 **BSD make 解析
+#      GNU 语法的抱怨，不是文件坏了**。我曾据此误判为 CRLF 问题，
+#      白改了两轮（详见 EXPERIENCE-LOG E111）。实测 gmake -n 同一目录 rc=0。
+# 4) RUNNER_TAG 必须是 runner 的真实 tag_list，不是它的 description：
+#    实测 GET /runners/1 → description='freebsd-shell', tag_list=['shell','freebsd']。
+#    取错会让 job 永远 pending 且不报错（比没有门禁更危险）。
+#
+# 环境适配点：RUNNER_TAG —— 换平台时设项目变量覆盖。
+# ============================================================
+stages:
+  - lint
+  - govern
+  - strict
+
+variables:
+  CFLAGS_BASE: "-g -Wall -fPIC"
+  RUNNER_TAG: "shell"
+
+workflow:
+  name: '$PIPELINE_NAME'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "test"
+      variables:
+        PIPELINE_NAME: 'MR !$CI_MERGE_REQUEST_IID  $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME → test  [档=test]'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
+      variables:
+        PIPELINE_NAME: 'MR !$CI_MERGE_REQUEST_IID  $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME → main  [档=prod]'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        PIPELINE_NAME: 'MR !$CI_MERGE_REQUEST_IID  $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME → $CI_MERGE_REQUEST_TARGET_BRANCH_NAME  [档=dev]'
+    - if: $CI_COMMIT_TAG
+      variables:
+        PIPELINE_NAME: 'tag $CI_COMMIT_TAG  [档=prod]'
+    - if: $CI_COMMIT_BRANCH == "develop"
+      variables:
+        PIPELINE_NAME: 'push develop  [档=dev]'
+    - if: $CI_COMMIT_BRANCH == "test"
+      variables:
+        PIPELINE_NAME: 'push test  [档=test]'
+    - if: $CI_COMMIT_BRANCH == "main"
+      variables:
+        PIPELINE_NAME: 'push main  [档=prod]'
+    - when: never
+
+default:
+  tags:
+    - $RUNNER_TAG
+
+# ------------------------------------------------------------
+# 档 1 · lint：编译 + 产物 + 行尾体检（所有分支都跑）
+# ------------------------------------------------------------
+compile_and_lint:
+  stage: lint
+  script:
+    - echo "== swisseph 门禁 · lint 档 =="
+    # GNU make 探测：FreeBSD 上 make=BSD make（不支持 ifeq），gmake=GNU Make。
+    # Linux 上 make 本身就是 GNU make，故两者都试，取先命中的那个。
+    - export MAKE="$(command -v gmake || command -v make)"
+    - echo "使用构建器：$MAKE"
+    - $MAKE clean >/dev/null 2>&1 || true
+    - $MAKE -k -j"$(nproc)" > /tmp/swe_build.log 2>&1 || true
+    - |
+      # 判编译成败：不看 make 退出码（并行 make 的退出码不可靠），
+      # 改为在日志里找失败特征 —— 这样能一次报出全部问题而非只报第一个。
+      # ★ 判据必须同时覆盖四类，否则会「判成编译无error 却实际已罢工」：
+      #   ① 编译错误           error:（cc 报）
+      #   ② make 自身致命错误  Fatal errors encountered（**无冒号、大写 F**）
+      #   ③ 行尾导致的解析失败 Invalid line
+      #   ④ 行尾导致的非法字符 Invalid character
+      # 首版只判 ①：make 已罢工却被判成「编译无 error」，直到产物缺失才暴露。
+      if grep -qE 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log; then
+        echo "FAIL: 编译失败，前 15 条："
+        grep -E 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log | head -15
+        echo "--- 日志尾部 ---"
+        tail -20 /tmp/swe_build.log
+        exit 1
+      fi
+      echo "OK  编译无失败特征"
+    - |
+      if [ ! -f libswe.a ]; then
+        echo "FAIL: 静态库 libswe.a 未生成"
+        echo "--- 日志尾部 ---"
+        tail -20 /tmp/swe_build.log
+        exit 1
+      fi
+      echo "OK  产物 libswe.a 存在（$(wc -c < libswe.a) 字节）"
+    - |
+      warns=$(grep -c 'warning:' /tmp/swe_build.log 2>/dev/null || true)
+      echo "INFO 编译告警数= ${warns:-0}（lint 档不阻断，strict 档用 -Werror）"
+    - |
+      # 行尾阻断检查。已配 .gitattributes 的 `* text=auto eol=lf` 从仓层面钉死，
+      # 这里的检查是第二道防线：确认检出结果确实是 LF。
+      # 用 printf 生成 CR 再 grep，不用 bash 的 ANSI-C 引用（dollar-quote +
+      # 反斜杠r）—— 它在 GitLab YAML 折叠 + FreeBSD /bin/sh 组合下会被截断，
+      # 表现为「脚本解析失败、无输出、exit 1」（首版就踩了这个）。
+      crlf_count=0
+      for f in $(find . -path ./.git -prune -o \( -name '*.c' -o -name '*.h' -o -name Makefile \) -type f -print 2>/dev/null); do
+        if LC_ALL=C grep -q "$(printf '\r')" "$f" 2>/dev/null; then
+          echo "  CR: $f"
+          crlf_count=$((crlf_count+1))
+        fi
+      done
+      # 只报告不阻断：实测本仓失败的真根因是 BSD/GNU make 之争，与行尾无关。
+      # CRLF 本身对 C 编译器只是警告（真正致命的是被 BSD make 误读的那部分）。
+      # .gitattributes 已钉 eol=lf，此处作体检用。
+      if [ "$crlf_count" -gt 0 ]; then
+        echo "WARN ${crlf_count} 个源文件检出后含 CRLF（.gitattributes 已钉 eol=lf，"
+        echo "     若这里非零说明检出未按规则转换，值得查 runner 侧配置）"
+      else
+        echo "OK  源文件行尾统一 LF"
+      fi
+    - $MAKE clean >/dev/null 2>&1 || true
+    - rm -f /tmp/swe_build.log
+
+# ------------------------------------------------------------
+# 档 2 · govern：头文件自洽 + 凭据 + 体积（test 与 main）
+# ------------------------------------------------------------
+govern_checks:
+  stage: govern
+  rules:
+    - if: $CI_COMMIT_BRANCH == "test"
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME =~ /^(test|main)$/
+  script:
+    - echo "== swisseph 门禁 · govern 档 =="
+    - |
+      # 头文件自洽：每个 .c 至少能找到一个同基名的 .h
+      #（swecl / swejpl 这类多同基名头文件组合属正常，故用通配）
+      orphan=0
+      for c in *.c; do
+        [ -f "$c" ] || continue
+        base="${c%.c}"
+        if [ ! -f "${base}.h" ] && [ "$(ls ${base}*.h 2>/dev/null | wc -l)" -eq 0 ]; then
+          echo "WARN $c 无同基名头文件（可能是独立 main 程序，不阻断）"
+          orphan=$((orphan+1))
+        fi
+      done
+      echo "OK  头文件自洽检查完成（无同基名头文件者：${orphan}）"
+    - |
+      # 凭据入库检查
+      if grep -rInE '(glpat-[A-Za-z0-9_-]+|PRIVATE-TOKEN)' \
+           --include='*.c' --include='*.h' --include='Makefile' . 2>/dev/null | head -5; then
+        echo "FAIL: 疑似凭据入库"
+        exit 1
+      fi
+      echo "OK  无凭据入库"
+    - |
+      # 体积护栏：本仓是刻意裁剪过的镜像（ephe/bin/doc 已移除，见 readme.md）
+      sz=$(du -sm . 2>/dev/null | cut -f1)
+      if [ "${sz:-0}" -gt 200 ]; then
+        echo "FAIL: 仓库 ${sz}MB 超过 200MB 护栏（可能误提交星历数据）"
+        exit 1
+      fi
+      echo "OK  体积 ${sz}MB（护栏 200MB）"
+    - |
+      if [ ! -f readme.md ] && [ ! -f README.md ]; then
+        echo "FAIL: 缺 README"
+        exit 1
+      fi
+      echo "OK  README 在位"
+
+# ------------------------------------------------------------
+# 档 3 · strict：零告警编译（main）
+# ------------------------------------------------------------
+strict_zero_warning:
+  stage: strict
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
+  script:
+    - echo "== swisseph 门禁 · strict 档（-Werror 零告警）=="
+    - export MAKE="$(command -v gmake || command -v make)"
+    - echo "使用构建器：$MAKE"
+    - $MAKE clean >/dev/null 2>&1 || true
+    - $MAKE -k CFLAGS="-g -Wall -fPIC -Werror" > /tmp/swe_strict.log 2>&1 || true
+    - |
+      # strict 档判据 = 零 warning。上游历史代码带大量告警，故失败时只报数量与前若干条，
+      # 便于分辨「新引入的告警」与「历史存量告警」——后者应通过独立提交治理，
+      # 而不是卡住每一次晋升。
+      w=$(grep -c 'warning:' /tmp/swe_strict.log 2>/dev/null || true)
+      if [ "${w:-0}" -gt 0 ]; then
+        echo "FAIL: 严格档有 ${w} 条告警（-Werror），前 15 条："
+        grep 'warning:' /tmp/swe_strict.log | head -15
+        exit 1
+      fi
+      echo "OK  零告警编译通过"
+    - $MAKE clean >/dev/null 2>&1 || true
+    - rm -f /tmp/swe_strict.log
