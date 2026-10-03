@@ -115,7 +115,12 @@ compile_and_lint:
       echo "OK  产物 libswe.a 存在（$(wc -c < libswe.a) 字节）"
     - |
       # 与 strict 档同口径：排除 ar/ld 等工具级提示，只数编译器告警
-      warns=$(grep 'warning:' /tmp/swe_build.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l)
+      # ★ || true 不是摆设，是必需：GitLab runner 用 bash 且开启 pipefail，
+      #   而 grep -vE「无匹配」时退出码=1 ⇒ 管道整体失败 ⇒ 脚本中断
+      #   （实测 exec 667 就死在这里：编译与产物都过了，却在校验告警数时 exit 1）。
+      #   探针结论（FreeBSD bash 5.3.20）：
+      #     set -eo pipefail 下无匹配 => rc=1；加 || true => rc=0
+      warns=$(grep 'warning:' /tmp/swe_build.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l || true)
       echo "INFO 编译器告警数= ${warns:-0}（lint 档不阻断，strict 档用 -Werror）"
     - |
       # 行尾阻断检查。已配 .gitattributes 的 `* text=auto eol=lf` 从仓层面钉死，
@@ -176,7 +181,7 @@ govern_checks:
       echo "OK  无凭据入库"
     - |
       # 体积护栏：本仓是刻意裁剪过的镜像（ephe/bin/doc 已移除，见 readme.md）
-      sz=$(du -sm . 2>/dev/null | cut -f1)
+      sz=$(du -sm . 2>/dev/null | cut -f1 || true)
       if [ "${sz:-0}" -gt 200 ]; then
         echo "FAIL: 仓库 ${sz}MB 超过 200MB 护栏（可能误提交星历数据）"
         exit 1
@@ -211,7 +216,8 @@ strict_zero_warning:
       #   实测踩到：`ar: warning: creating libswe.a` 是 ar 建库时的正常输出
       #   （延迟创建符号表），不是代码问题，但它含 warning: 被grep 抓到
       #   => strict 档误判失败。故按工具名前缀排除。
-      w=$(grep 'warning:' /tmp/swe_strict.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l)
+      # ★ 同上：pipefail 下 grep -vE 无匹配会中断脚本，必须 || true
+      w=$(grep 'warning:' /tmp/swe_strict.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l || true)
       if [ "${w:-0}" -gt 0 ]; then
         echo "FAIL: 严格档有 ${w} 条编译告警（-Werror），前 15 条："
         grep 'warning:' /tmp/swe_strict.log | grep -vE '^(ar|ranlib|ld|link):' | head -15
