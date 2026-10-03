@@ -114,8 +114,9 @@ compile_and_lint:
       fi
       echo "OK  产物 libswe.a 存在（$(wc -c < libswe.a) 字节）"
     - |
-      warns=$(grep -c 'warning:' /tmp/swe_build.log 2>/dev/null || true)
-      echo "INFO 编译告警数= ${warns:-0}（lint 档不阻断，strict 档用 -Werror）"
+      # 与 strict 档同口径：排除 ar/ld 等工具级提示，只数编译器告警
+      warns=$(grep 'warning:' /tmp/swe_build.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l)
+      echo "INFO 编译器告警数= ${warns:-0}（lint 档不阻断，strict 档用 -Werror）"
     - |
       # 行尾阻断检查。已配 .gitattributes 的 `* text=auto eol=lf` 从仓层面钉死，
       # 这里的检查是第二道防线：确认检出结果确实是 LF。
@@ -206,11 +207,20 @@ strict_zero_warning:
       # strict 档判据 = 零 warning。上游历史代码带大量告警，故失败时只报数量与前若干条，
       # 便于分辨「新引入的告警」与「历史存量告警」——后者应通过独立提交治理，
       # 而不是卡住每一次晋升。
-      w=$(grep -c 'warning:' /tmp/swe_strict.log 2>/dev/null || true)
+      # ★ 只抓编译器的告警，排除 ar/ld 等工具的常规提示。
+      #   实测踩到：`ar: warning: creating libswe.a` 是 ar 建库时的正常输出
+      #   （延迟创建符号表），不是代码问题，但它含 warning: 被grep 抓到
+      #   => strict 档误判失败。故按工具名前缀排除。
+      w=$(grep 'warning:' /tmp/swe_strict.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l)
       if [ "${w:-0}" -gt 0 ]; then
-        echo "FAIL: 严格档有 ${w} 条告警（-Werror），前 15 条："
-        grep 'warning:' /tmp/swe_strict.log | head -15
+        echo "FAIL: 严格档有 ${w} 条编译告警（-Werror），前 15 条："
+        grep 'warning:' /tmp/swe_strict.log | grep -vE '^(ar|ranlib|ld|link):' | head -15
         exit 1
+      fi
+      # 工具级提示单独说明，避免下次再被它绊住
+      toolw=$(grep -cE '^(ar|ranlib|ld|link): warning:' /tmp/swe_strict.log 2>/dev/null || true)
+      if [ "${toolw:-0}" -gt 0 ]; then
+        echo "INFO 另有 ${toolw} 条工具级提示（ar/ld 等），不计入判据"
       fi
       echo "OK  零告警编译通过"
     - $MAKE clean >/dev/null 2>&1 || true
