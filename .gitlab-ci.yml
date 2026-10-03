@@ -20,10 +20,16 @@
 # 1) 不引入任何凭据：门禁纯离线，不读 CI 变量里的令牌。理由：把 PAT 放进 CI 变量
 #    会让任何 job 都能读到它，最小权限治理倒退。
 # 2) 不加 docs-only 跳过：本仓全是秒级静态检查，跳过会让「改注释」失守门禁。
-# 3) 行尾**阻断**（配合 .gitattributes 钉死 eol=lf）：首版把行尾降级为 WARN，
-#    理由是「上游历史 CRLF，别逼我做无关重写」；实测证明这个宽容会**掩盖真故障**
-#    —— make 对 CRLF 的容忍度远低于 C 编译器，CRLF 直接让 make 罢工。改为：
-#    .gitattributes 钉死 eol=lf + 门禁阻断，两头都不留缺口。
+# 3) **用 gmake，不用 make**（本仓最关键的一条）：
+#    FreeBSD 上同时装了两个 make：
+#      /usr/bin/make        = BSD make（**不支持** ifeq/else/endif 条件语法）
+#      /usr/local/bin/gmake = GNU Make 4.4.1（支持）
+#    本仓 Makefile 是 GNU 语法 ⇒ 调make 会刷出一堆
+#      Makefile:34: Invalid line "ifeq ($(OS), Darwin)"
+#      make: Fatal errors encountered -- cannot continue
+#    ★ 那些 "Invalid character" / "Invalid line" 噪音是 **BSD make 解析
+#      GNU 语法的抱怨，不是文件坏了**。我曾据此误判为 CRLF 问题，
+#      白改了两轮（详见 EXPERIENCE-LOG E111）。实测 gmake -n 同一目录 rc=0。
 # 4) RUNNER_TAG 必须是 runner 的真实 tag_list，不是它的 description：
 #    实测 GET /runners/1 → description='freebsd-shell', tag_list=['shell','freebsd']。
 #    取错会让 job 永远 pending 且不报错（比没有门禁更危险）。
@@ -76,8 +82,12 @@ compile_and_lint:
   stage: lint
   script:
     - echo "== swisseph 门禁 · lint 档 =="
-    - make clean >/dev/null 2>&1 || true
-    - make -k -j"$(nproc)" > /tmp/swe_build.log 2>&1 || true
+    # GNU make 探测：FreeBSD 上 make=BSD make（不支持 ifeq），gmake=GNU Make。
+    # Linux 上 make 本身就是 GNU make，故两者都试，取先命中的那个。
+    - export MAKE="$(command -v gmake || command -v make)"
+    - echo "使用构建器：$MAKE"
+    - $MAKE clean >/dev/null 2>&1 || true
+    - $MAKE -k -j"$(nproc)" > /tmp/swe_build.log 2>&1 || true
     - |
       # 判编译成败：不看 make 退出码（并行 make 的退出码不可靠），
       # 改为在日志里找失败特征 —— 这样能一次报出全部问题而非只报第一个。
@@ -119,13 +129,16 @@ compile_and_lint:
           crlf_count=$((crlf_count+1))
         fi
       done
+      # 只报告不阻断：实测本仓失败的真根因是 BSD/GNU make 之争，与行尾无关。
+      # CRLF 本身对 C 编译器只是警告（真正致命的是被 BSD make 误读的那部分）。
+      # .gitattributes 已钉 eol=lf，此处作体检用。
       if [ "$crlf_count" -gt 0 ]; then
-        echo "FAIL: ${crlf_count} 个源文件含 CRLF"
-        echo "  ^ make 对 CRLF 零容忍（会报 Invalid line / Fatal errors），须归 LF 后再提交"
-        exit 1
+        echo "WARN ${crlf_count} 个源文件检出后含 CRLF（.gitattributes 已钉 eol=lf，"
+        echo "     若这里非零说明检出未按规则转换，值得查 runner 侧配置）"
+      else
+        echo "OK  源文件行尾统一 LF"
       fi
-      echo "OK  源文件行尾统一 LF"
-    - make clean >/dev/null 2>&1 || true
+    - $MAKE clean >/dev/null 2>&1 || true
     - rm -f /tmp/swe_build.log
 
 # ------------------------------------------------------------
@@ -185,8 +198,10 @@ strict_zero_warning:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
   script:
     - echo "== swisseph 门禁 · strict 档（-Werror 零告警）=="
-    - make clean >/dev/null 2>&1 || true
-    - make -k CFLAGS="-g -Wall -fPIC -Werror" > /tmp/swe_strict.log 2>&1 || true
+    - export MAKE="$(command -v gmake || command -v make)"
+    - echo "使用构建器：$MAKE"
+    - $MAKE clean >/dev/null 2>&1 || true
+    - $MAKE -k CFLAGS="-g -Wall -fPIC -Werror" > /tmp/swe_strict.log 2>&1 || true
     - |
       # strict 档判据 = 零 warning。上游历史代码带大量告警，故失败时只报数量与前若干条，
       # 便于分辨「新引入的告警」与「历史存量告警」——后者应通过独立提交治理，
@@ -198,5 +213,5 @@ strict_zero_warning:
         exit 1
       fi
       echo "OK  零告警编译通过"
-    - make clean >/dev/null 2>&1 || true
+    - $MAKE clean >/dev/null 2>&1 || true
     - rm -f /tmp/swe_strict.log
