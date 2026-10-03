@@ -32,11 +32,14 @@ stages:
 variables:
   # C 编译告警即错误只在 strict 档开启（-Werror），lint 档保留告警可见但不阻断
   CFLAGS_BASE: "-g -Wall -fPIC"
-  # ★ 必须与本实例真实 runner 匹配，否则流水线永远 pending（无runner 可接）。
-  #   实测（2026-10-03）：ZSK/AAS 的容器类 job 跑在 freebsd-docker-podman，
-  #   devops-infra 的静态检查跑在 freebsd-shell。本仓只需编译器 ⇒ 两者皆可，
-  #   优先 freebsd-shell（免拉镜像、更快）。换平台时设项目变量覆盖。
-  RUNNER_TAG: "freebsd-shell"
+  # ★ 必须与本实例 runner 的**真实 tag_list** 匹配，否则流水线永远 pending 且不报错。
+  #   实测（2026-10-03，GET /runners/1、/runners/2）：
+  #     runner #1 freebsd-shell        tag_list=['shell','freebsd']  run_untagged=true
+  #     runner #2 freebsd-docker-podman  tag_list=['docker']  run_untagged=false
+  #   ★★ **runner 的「描述」不是 tag**！ 只是它的 description，
+  #      拿它当 tag 写进 CI 会让job 永远pending（我先犯了这错，靠查API 才抓出来）。
+  #   本仓只需编译器 ⇒ 选 shell（免拉镜像更快）。
+  RUNNER_TAG: "shell"
 
 # 防止 push 与 merge_request 触发重复流水线；MR 流水线按【目标分支】取档 ——
 # 必须在合并前就用目标档验证，否则目标档只能等合并后验证，门禁更弱。
