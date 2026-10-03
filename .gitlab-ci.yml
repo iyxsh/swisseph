@@ -20,9 +20,10 @@
 # 1) 不引入任何凭据：门禁纯离线，不读 CI 变量里的令牌。理由：把 PAT 放进 CI 变量
 #    会让任何 job 都能读到它，最小权限治理倒退。
 # 2) 不加 docs-only 跳过：本仓全是秒级静态检查，跳过会让「改注释」失守门禁。
-# 3) 行尾只报告不阻断：本仓历史文件在上游就是 CRLF（仓内 blob 是 LF，但工作区
-#    可能是 CRLF）。为避免「门禁一上来就红、逼人做无关的大规模行尾重写」，
-#    行尾检查降级为 WARN。真正的行尾治理应是一次独立提交，不混在门禁里。
+# 3) 行尾**阻断**（配合 .gitattributes 钉死 eol=lf）：首版把行尾降级为 WARN，
+#    理由是「上游历史 CRLF，别逼我做无关重写」；实测证明这个宽容会**掩盖真故障**
+#    —— make 对 CRLF 的容忍度远低于 C 编译器，CRLF 直接让 make 罢工。改为：
+#    .gitattributes 钉死 eol=lf + 门禁阻断，两头都不留缺口。
 # 4) RUNNER_TAG 必须是 runner 的真实 tag_list，不是它的 description：
 #    实测 GET /runners/1 → description='freebsd-shell', tag_list=['shell','freebsd']。
 #    取错会让 job 永远 pending 且不报错（比没有门禁更危险）。
@@ -79,15 +80,21 @@ compile_and_lint:
     - make -k -j"$(nproc)" > /tmp/swe_build.log 2>&1 || true
     - |
       # 判编译成败：不看 make 退出码（并行 make 的退出码不可靠），
-      # 改为在日志里找 error —— 这样能一次报出全部错误而非只报第一个。
-      if grep -qE 'error:' /tmp/swe_build.log; then
-        echo "FAIL: 编译有 error，前 15 条："
-        grep -E 'error:' /tmp/swe_build.log | head -15
+      # 改为在日志里找失败特征 —— 这样能一次报出全部问题而非只报第一个。
+      # ★ 判据必须同时覆盖四类，否则会「判成编译无error 却实际已罢工」：
+      #   ① 编译错误           error:（cc 报）
+      #   ② make 自身致命错误  Fatal errors encountered（**无冒号、大写 F**）
+      #   ③ 行尾导致的解析失败 Invalid line
+      #   ④ 行尾导致的非法字符 Invalid character
+      # 首版只判 ①：make 已罢工却被判成「编译无 error」，直到产物缺失才暴露。
+      if grep -qE 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log; then
+        echo "FAIL: 编译失败，前 15 条："
+        grep -E 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log | head -15
         echo "--- 日志尾部 ---"
         tail -20 /tmp/swe_build.log
         exit 1
       fi
-      echo "OK  编译无 error"
+      echo "OK  编译无失败特征"
     - |
       if [ ! -f libswe.a ]; then
         echo "FAIL: 静态库 libswe.a 未生成"
@@ -100,20 +107,24 @@ compile_and_lint:
       warns=$(grep -c 'warning:' /tmp/swe_build.log 2>/dev/null || true)
       echo "INFO 编译告警数= ${warns:-0}（lint 档不阻断，strict 档用 -Werror）"
     - |
-      # 行尾体检（只报告不阻断）。用 printf 生成 CR 再 grep，
-      # 不用 bash的 ANSI-C 引用（dollar-quote 转义反斜杠r）—— 它在 GitLab YAML
-      # 折叠 + FreeBSD /bin/sh 组合下会被截断，表现为「脚本解析失败、无输出、exit 1」。
+      # 行尾阻断检查。已配 .gitattributes 的 `* text=auto eol=lf` 从仓层面钉死，
+      # 这里的检查是第二道防线：确认检出结果确实是 LF。
+      # 用 printf 生成 CR 再 grep，不用 bash 的 ANSI-C 引用（dollar-quote +
+      # 反斜杠r）—— 它在 GitLab YAML 折叠 + FreeBSD /bin/sh 组合下会被截断，
+      # 表现为「脚本解析失败、无输出、exit 1」（首版就踩了这个）。
       crlf_count=0
       for f in $(find . -path ./.git -prune -o \( -name '*.c' -o -name '*.h' -o -name Makefile \) -type f -print 2>/dev/null); do
         if LC_ALL=C grep -q "$(printf '\r')" "$f" 2>/dev/null; then
+          echo "  CR: $f"
           crlf_count=$((crlf_count+1))
         fi
       done
       if [ "$crlf_count" -gt 0 ]; then
-        echo "WARN ${crlf_count} 个源文件含 CRLF（历史遗留，不阻断；行尾治理请单独提交）"
-      else
-        echo "OK  源文件行尾统一 LF"
+        echo "FAIL: ${crlf_count} 个源文件含 CRLF"
+        echo "  ^ make 对 CRLF 零容忍（会报 Invalid line / Fatal errors），须归 LF 后再提交"
+        exit 1
       fi
+      echo "OK  源文件行尾统一 LF"
     - make clean >/dev/null 2>&1 || true
     - rm -f /tmp/swe_build.log
 
