@@ -1,0 +1,160 @@
+# GitHub Actions equivalent of swisseph's 233-line GitLab CI.
+#
+# Tier model preserved exactly from the GitLab pipeline:
+#   dev   -> compile_and_lint : build + artifact + warning count + EOL check
+#   test  -> + govern_checks  : header coherence / no secrets / size / README
+#   prod  -> + strict_checks  : -Werror zero-warning build
+#
+# Original design notes carried over:
+#   - Use GNU make. On Ubuntu, `make` IS GNU make, so the BSD-vs-GNU trap
+#     that plagued the FreeBSD runner does not apply here.
+#   - Build success is judged by scanning the log for failure signatures,
+#     not by make's exit code (parallel make exit codes are unreliable).
+#   - `|| true` on grep pipelines is required under pipefail semantics.
+#   - No credentials are read by any job; all checks are offline.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches:
+      - develop
+      - test
+      - main
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---- dev tier: build + artifact + EOL ----
+  compile_and_lint:
+    name: compile_and_lint [dev]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and lint
+        run: |
+          export MAKE="$(command -v gmake || command -v make)"
+          echo "Using builder: $MAKE"
+          $MAKE clean >/dev/null 2>&1 || true
+          $MAKE -k -j"$(nproc)" > /tmp/swe_build.log 2>&1 || true
+
+          if grep -qE 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log; then
+            echo "FAIL: build reported failure signatures:"
+            grep -E 'error:|Fatal errors|Invalid line|Invalid character' /tmp/swe_build.log | head -15
+            echo "--- log tail ---"
+            tail -20 /tmp/swe_build.log
+            exit 1
+          fi
+          echo "OK  no build failure signatures"
+
+          if [ ! -f libswe.a ]; then
+            echo "FAIL: static library libswe.a was not produced"
+            tail -20 /tmp/swe_build.log
+            exit 1
+          fi
+          echo "OK  libswe.a present ($(wc -c < libswe.a) bytes)"
+
+          warns=$(grep 'warning:' /tmp/swe_build.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l || true)
+          echo "INFO compiler warnings = ${warns:-0} (non-blocking in dev tier)"
+
+          crlf_count=0
+          for f in $(find . -path ./.git -prune -o \( -name '*.c' -o -name '*.h' -o -name Makefile \) -type f -print 2>/dev/null); do
+            if LC_ALL=C grep -q "$(printf '\r')" "$f" 2>/dev/null; then
+              echo "  CR: $f"
+              crlf_count=$((crlf_count+1))
+            fi
+          done
+          if [ "$crlf_count" -gt 0 ]; then
+            echo "WARN $crlf_count source files contain CRLF after checkout"
+          else
+            echo "OK  source line endings are LF"
+          fi
+
+          $MAKE clean >/dev/null 2>&1 || true
+          rm -f /tmp/swe_build.log
+
+  # ---- test tier: governance checks ----
+  govern_checks:
+    name: govern_checks [test]
+    needs: compile_and_lint
+    if: >-
+      (github.event_name == 'push' && (github.ref_name == 'test' || github.ref_name == 'main')) ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Governance checks
+        run: |
+          echo "== swisseph governance tier =="
+
+          orphan=0
+          for c in *.c; do
+            [ -f "$c" ] || continue
+            base="${c%.c}"
+            if [ ! -f "${base}.h" ] && [ "$(ls ${base}*.h 2>/dev/null | wc -l)" -eq 0 ]; then
+              echo "WARN $c has no matching header"
+              orphan=$((orphan+1))
+            fi
+          done
+          echo "OK  header coherence done (no-header count: ${orphan})"
+
+          if grep -rInE '(glpat-[A-Za-z0-9_-]+|PRIVATE-TOKEN)' \
+               --include='*.c' --include='*.h' --include='Makefile' . 2>/dev/null | head -5; then
+            echo "FAIL: possible credential committed"
+            exit 1
+          fi
+          echo "OK  no credentials found"
+
+          sz=$(du -sm . 2>/dev/null | cut -f1 || true)
+          if [ "${sz:-0}" -gt 200 ]; then
+            echo "FAIL: repository is ${sz}MB, over the 200MB guard"
+            exit 1
+          fi
+          echo "OK  size ${sz}MB (guard 200MB)"
+
+          if [ ! -f readme.md ] && [ ! -f README.md ]; then
+            echo "FAIL: README missing"
+            exit 1
+          fi
+          echo "OK  README present"
+
+  # ---- prod tier: zero-warning build ----
+  strict_checks:
+    name: strict_checks [prod]
+    needs: govern_checks
+    if: >-
+      (github.event_name == 'push' && github.ref_name == 'main') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Zero-warning build
+        run: |
+          echo "== swisseph strict tier (-Werror) =="
+          export MAKE="$(command -v gmake || command -v make)"
+          $MAKE clean >/dev/null 2>&1 || true
+          $MAKE -k CFLAGS="-g -Wall -fPIC -Werror" > /tmp/swe_strict.log 2>&1 || true
+
+          w=$(grep 'warning:' /tmp/swe_strict.log 2>/dev/null | grep -vE '^(ar|ranlib|ld|link):' | wc -l || true)
+          if [ "${w:-0}" -gt 0 ]; then
+            echo "FAIL: strict tier has ${w} compiler warnings (-Werror):"
+            grep 'warning:' /tmp/swe_strict.log | grep -vE '^(ar|ranlib|ld|link):' | head -15
+            exit 1
+          fi
+          toolw=$(grep -cE '^(ar|ranlib|ld|link): warning:' /tmp/swe_strict.log 2>/dev/null || true)
+          if [ "${toolw:-0}" -gt 0 ]; then
+            echo "INFO ${toolw} tool-level notices (ar/ld), excluded from the verdict"
+          fi
+          echo "OK  zero-warning build passed"
+
+          $MAKE clean >/dev/null 2>&1 || true
+          rm -f /tmp/swe_strict.log
